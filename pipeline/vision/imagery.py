@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import os
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,11 +14,21 @@ from urllib.parse import urlencode
 import geopandas as gpd
 import requests
 
+from ..redaction import known_secret_values, redact_secrets
+
 PROJECTED_CRS = "EPSG:32633"
 WGS84 = "EPSG:4326"
 ESRI_EXPORT_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/export"
 GOOGLE_STATIC_MAPS_URL = "https://maps.googleapis.com/maps/api/staticmap"
 MAPBOX_STATIC_URL = "https://api.mapbox.com/styles/v1/mapbox/satellite-v9/static"
+IMAGE_CONTENT_PREFIXES = ("image/",)
+NON_IMAGE_CONTENT_TYPES = {
+    "text/html",
+    "text/plain",
+    "application/json",
+    "application/xml",
+    "application/xhtml+xml",
+}
 
 
 @dataclass(frozen=True)
@@ -32,6 +43,60 @@ class ImageryRequest:
     height: int
     zoom: int | None = None
     extent_m: float | None = None
+
+
+def vision_image_cache_dir(cache_dir: Path) -> Path:
+    """Directory shared by AIVisionStep cache checks and the vision provider downloads."""
+    return Path(cache_dir) / "vision"
+
+
+def looks_like_image_bytes(content: bytes) -> bool:
+    if not content or len(content) < 12:
+        return False
+    head = content.lstrip()[:64].lower()
+    if head.startswith((b"<!doctype", b"<html", b"<?xml", b"<head", b"<body", b"{", b"[")):
+        return False
+    if content.startswith(b"\xff\xd8\xff"):
+        return True
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if content.startswith((b"GIF87a", b"GIF89a")):
+        return True
+    if len(content) >= 12 and content.startswith(b"RIFF") and content[8:12] == b"WEBP":
+        return True
+    return False
+
+
+def _file_is_image(path: Path) -> bool:
+    try:
+        with path.open("rb") as handle:
+            return looks_like_image_bytes(handle.read(64))
+    except OSError:
+        return False
+
+
+def _content_type(response) -> str:
+    headers = getattr(response, "headers", {}) or {}
+    raw = headers.get("Content-Type") or headers.get("content-type") or ""
+    return str(raw).split(";")[0].strip().lower()
+
+
+def response_is_image(response) -> bool:
+    content_type = _content_type(response)
+    if content_type in NON_IMAGE_CONTENT_TYPES or content_type.startswith("text/") or "html" in content_type:
+        return False
+    content = getattr(response, "content", b"") or b""
+    if not looks_like_image_bytes(content):
+        return False
+    if not content_type:
+        return True
+    if content_type.startswith(IMAGE_CONTENT_PREFIXES) or content_type in {
+        "application/octet-stream",
+        "binary/octet-stream",
+        "application/binary",
+    }:
+        return True
+    return False
 
 
 def _segment_midpoint_lonlat(geometry) -> tuple[float, float]:
@@ -87,6 +152,23 @@ def _build_esri_url(lat: float, lon: float, width: int, height: int, extent_m: f
     return f"{ESRI_EXPORT_URL}?{urlencode(params)}"
 
 
+def _public_url(url: str) -> str:
+    return redact_secrets(url, known_secret_values())
+
+
+def _redact_meta(meta: dict[str, Any]) -> dict[str, Any]:
+    cleaned = dict(meta)
+    if cleaned.get("url"):
+        cleaned["url"] = _public_url(str(cleaned["url"]))
+    return cleaned
+
+
+def _persist_meta(meta_path: Path, meta: dict[str, Any]) -> dict[str, Any]:
+    cleaned = _redact_meta(meta)
+    meta_path.write_text(json.dumps(cleaned, ensure_ascii=False, indent=2), encoding="utf-8")
+    return cleaned
+
+
 def resolve_imagery_request(
     segment: dict[str, Any],
     cache_dir: Path,
@@ -134,6 +216,20 @@ def resolve_imagery_request(
     )
 
 
+def _load_cached_meta(request: ImageryRequest) -> dict[str, Any] | None:
+    if not request.image_path.is_file() or not request.meta_path.is_file():
+        return None
+    if not _file_is_image(request.image_path):
+        return None
+    meta = json.loads(request.meta_path.read_text(encoding="utf-8"))
+    cleaned = _redact_meta(meta)
+    cleaned["cache_hit"] = True
+    cleaned["image_path"] = str(request.image_path)
+    if cleaned != meta:
+        _persist_meta(request.meta_path, cleaned)
+    return cleaned
+
+
 def download_segment_satellite_image(
     segment: dict[str, Any],
     cache_dir: Path,
@@ -144,40 +240,72 @@ def download_segment_satellite_image(
     zoom: int = 17,
     extent_m: float = 500.0,
     force: bool = False,
+    max_retries: int = 2,
+    retry_backoff_seconds: float = 1.0,
 ) -> dict[str, Any]:
     request = resolve_imagery_request(segment, cache_dir, width=width, height=height, zoom=zoom, extent_m=extent_m)
-    if request.image_path.exists() and request.meta_path.exists() and not force:
-        meta = json.loads(request.meta_path.read_text(encoding="utf-8"))
-        meta["cache_hit"] = True
-        meta["image_path"] = str(request.image_path)
-        return meta
+    if not force:
+        cached = _load_cached_meta(request)
+        if cached is not None:
+            return cached
 
     if logger is not None:
         logger.info("Downloading satellite image for %s via %s", segment.get("segment_id"), request.provider)
-    response = requests.get(
-        request.url,
-        headers={"User-Agent": "coastpilot/0.3.0 (PokeVisionProvider)"},
-        timeout=240,
-    )
-    response.raise_for_status()
-    request.image_path.write_bytes(response.content)
-    meta = {
-        "segment_id": segment.get("segment_id"),
-        "provider": request.provider,
-        "url": request.url,
-        "image_path": str(request.image_path),
-        "meta_path": str(request.meta_path),
-        "midpoint_lon": request.midpoint_lon,
-        "midpoint_lat": request.midpoint_lat,
-        "width": request.width,
-        "height": request.height,
-        "zoom": request.zoom,
-        "extent_m": request.extent_m,
-        "bytes": len(response.content),
-        "downloaded_at": datetime.now(timezone.utc).isoformat(),
-        "cache_hit": False,
-    }
-    request.meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    last_error = "satellite image download failed"
+    attempts = max(0, int(max_retries)) + 1
+    for attempt in range(attempts):
+        partial = request.image_path.with_suffix(request.image_path.suffix + ".part")
+        try:
+            response = requests.get(
+                request.url,
+                headers={"User-Agent": "coastpilot/1.0.0 (imagery)"},
+                timeout=240,
+            )
+            response.raise_for_status()
+            if not response_is_image(response):
+                raise ValueError(
+                    f"response is not an image (content-type={_content_type(response) or 'missing'})"
+                )
+            partial.write_bytes(response.content)
+            partial.replace(request.image_path)
+            meta = {
+                "segment_id": segment.get("segment_id"),
+                "provider": request.provider,
+                "url": _public_url(request.url),
+                "image_path": str(request.image_path),
+                "meta_path": str(request.meta_path),
+                "midpoint_lon": request.midpoint_lon,
+                "midpoint_lat": request.midpoint_lat,
+                "width": request.width,
+                "height": request.height,
+                "zoom": request.zoom,
+                "extent_m": request.extent_m,
+                "bytes": len(response.content),
+                "content_type": _content_type(response),
+                "downloaded_at": datetime.now(timezone.utc).isoformat(),
+                "cache_hit": False,
+            }
+            return _persist_meta(request.meta_path, meta)
+        except Exception as exc:
+            last_error = redact_secrets(str(exc), known_secret_values())[:500]
+            if partial.exists():
+                partial.unlink()
+            if attempt >= attempts - 1:
+                break
+            if retry_backoff_seconds:
+                time.sleep(retry_backoff_seconds * (2 ** attempt))
+            if logger is not None:
+                logger.warning(
+                    "Satellite download attempt %s failed for %s: %s",
+                    attempt + 1,
+                    segment.get("segment_id"),
+                    last_error,
+                )
     if logger is not None:
-        logger.info("Cached satellite image at %s", request.image_path)
-    return meta
+        logger.warning(
+            "Satellite download failed for %s: %s",
+            segment.get("segment_id"),
+            last_error,
+        )
+    raise RuntimeError(f"satellite image download failed: {last_error}") from None

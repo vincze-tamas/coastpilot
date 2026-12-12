@@ -75,11 +75,16 @@ class TestQualityReportCLI(unittest.TestCase):
         })
 
     def test_failed_pipeline_does_not_generate_quality_report(self):
-        self.classification.side_effect = RuntimeError("classification failed")
-        with self.assertRaisesRegex(RuntimeError, "classification failed"):
-            self.run_cli("--quality-report", str(self.report))
+        self.classification.side_effect = RuntimeError("classification failed key=super-secret-key")
+        self.assertEqual(self.run_cli("--quality-report", str(self.report)), 1)
         self.metrics.assert_not_called()
         self.assertFalse(self.report.exists())
+        manifest_text = self.config.manifest_path.read_text(encoding="utf-8")
+        manifest = json.loads(manifest_text)
+        self.assertEqual(manifest["status"], "failed")
+        self.assertEqual(manifest["error"]["type"], "RuntimeError")
+        self.assertNotIn("super-secret-key", manifest_text)
+        self.assertIn("[REDACTED]", manifest["error"]["message"])
 
 
 if __name__ == "__main__":

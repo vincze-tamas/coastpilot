@@ -6,6 +6,7 @@ import geopandas as gpd
 
 from ..config import PipelineConfig
 from ..osm import load_geojson, save_geojson
+from ..redaction import redact_secrets
 from .base import AIAnalyzer
 
 
@@ -45,7 +46,12 @@ def apply_ai_classification(
         classification = analyzer.classify_segment(row.to_dict(), context=context)
         updated.at[idx, "ai_surface_class"] = classification.label
         updated.at[idx, "ai_confidence"] = classification.confidence
-        updated.at[idx, "ai_rationale"] = classification.rationale
+        rationale = classification.rationale or ""
+        if classification.label in (None, ""):
+            rationale = "vision_backend_error" if (classification.raw or {}).get("vision_backend_error") else "ai_call_failed"
+        else:
+            rationale = redact_secrets(rationale)
+        updated.at[idx, "ai_rationale"] = rationale
         updated.at[idx, "ai_provider"] = classification.provider
         updated.at[idx, "needs_ai"] = classification.needs_human_review
         results.append(classification)

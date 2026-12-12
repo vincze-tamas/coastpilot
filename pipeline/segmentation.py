@@ -5,7 +5,7 @@ from typing import Iterable, List
 
 import geopandas as gpd
 from shapely.geometry import LineString, MultiLineString
-from shapely.ops import linemerge
+from shapely.ops import linemerge, substring
 
 from .config import PipelineConfig
 from .osm import load_geojson, save_geojson
@@ -31,24 +31,32 @@ def _iter_line_parts(geometry) -> Iterable[LineString]:
     return []
 
 
+def _as_lines(geometry) -> List[LineString]:
+    if geometry is None or geometry.is_empty:
+        return []
+    if isinstance(geometry, LineString):
+        return [geometry] if geometry.length > 0 else []
+    if isinstance(geometry, MultiLineString):
+        return [part for part in geometry.geoms if isinstance(part, LineString) and part.length > 0]
+    return []
+
+
 def _segment_line(line: LineString, segment_length_m: float) -> List[LineString]:
+    """Split a line into pieces that keep the original vertices, not endpoint chords."""
     length = float(line.length)
     if length == 0:
         return []
     if length <= segment_length_m:
         return [line]
-    distances = [0.0]
-    d = segment_length_m
-    while d < length:
-        distances.append(d)
-        d += segment_length_m
-    distances.append(length)
-    points = [line.interpolate(dist) for dist in distances]
     segments: List[LineString] = []
-    for idx in range(len(points) - 1):
-        seg = LineString([points[idx], points[idx + 1]])
-        if seg.length > 0:
-            segments.append(seg)
+    start = 0.0
+    while start < length - 1e-6:
+        end = min(start + segment_length_m, length)
+        piece = substring(line, start, end)
+        segments.extend(_as_lines(piece))
+        if end >= length - 1e-6:
+            break
+        start = end
     return segments
 
 

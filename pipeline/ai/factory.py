@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from typing import Any
 
 from ..config import PipelineConfig
+from ..vision.imagery import vision_image_cache_dir
 from .providers import (
     HttpAIAnalyzer,
     LocalCommandAIAnalyzer,
@@ -44,7 +44,7 @@ def build_ai_analyzer(config: PipelineConfig, overrides: dict[str, Any] | None =
         return LocalCommandAIAnalyzer(command=command.split())
 
     if provider in {"poke", "poke_vision", "vision"}:
-        image_cache_dir = Path(config.cache_dir / "vision")
+        image_cache_dir = vision_image_cache_dir(config.cache_dir)
         return PokeVisionProvider(
             image_cache_dir=image_cache_dir,
             endpoint=endpoint or "http://127.0.0.1:11434/api/chat",
@@ -56,6 +56,8 @@ def build_ai_analyzer(config: PipelineConfig, overrides: dict[str, Any] | None =
             max_output_tokens=config.ai_max_output_tokens,
             image_width=config.vision_image_width,
             image_height=config.vision_image_height,
+            image_zoom=config.vision_image_zoom,
+            image_extent_m=config.vision_image_extent_m,
         )
 
     if provider in {"openai_compatible", "openai", "api"}:

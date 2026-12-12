@@ -196,5 +196,184 @@ class TestAIVisionStep(unittest.TestCase):
             self.assertEqual(out.loc[0, 'ai_surface_class'], 'sand')
 
 
+class RecordingAnalyzer(DummyAnalyzer):
+    def __init__(self):
+        self.calls = []
+
+    def classify_segment(self, segment, context=None):
+        self.calls.append(segment.get('segment_id'))
+        from pipeline.ai.base import AIClassification
+        return AIClassification(
+            label='sand',
+            confidence=0.9,
+            rationale='ok',
+            provider='dummy',
+            raw={'usage': {'total_tokens': 100}, 'image_meta': {'cache_hit': True}},
+        )
+
+
+def _vision_fixture(tmp_path, rows):
+    gdf = gpd.GeoDataFrame(rows, geometry='geometry', crs='EPSG:4326')
+    in_path = tmp_path / 'segments.geojson'
+    out_path = tmp_path / 'segments_classified.geojson'
+    gdf.to_file(in_path, driver='GeoJSON')
+    cfg = SimpleNamespace(
+        classified_geojson=out_path,
+        segments_geojson=in_path,
+        cache_dir=tmp_path / 'cache',
+        data_dir=tmp_path / 'data',
+        version='test',
+        rock_min_confidence=0.90,
+        prefer_rock_weight=1.0,
+        ai_provider='noop',
+        vision_image_width=320,
+        vision_image_height=240,
+        vision_image_zoom=17,
+        vision_image_extent_m=500.0,
+        ai_budget_max_tokens=None,
+        ai_budget_max_usd=None,
+        ai_max_output_tokens=384,
+        ai_usd_per_million_tokens=0.30,
+    )
+    cfg.cache_dir.mkdir(parents=True, exist_ok=True)
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    return cfg
+
+
+class TestAIVisionFixes(unittest.TestCase):
+    def test_provider_override_is_not_hardcoded_and_cache_size_is_propagated(self):
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            cfg = _vision_fixture(tmp_path, [
+                {'segment_id': 'a', 'needs_ai': True, 'ai_surface_class': None, 'ai_vision_version': None, 'geometry': Point(14.0, 45.0)},
+            ])
+            class Req: pass
+            req = Req()
+            req.image_path = tmp_path / 'x.jpg'
+            req.meta_path = tmp_path / 'x.meta.json'
+            req.image_path.write_bytes(b'x')
+            req.meta_path.write_text('{}')
+            captured = {}
+
+            def fake_build(config, overrides=None):
+                captured['provider'] = config.ai_provider
+                captured['overrides'] = overrides
+                return DummyAnalyzer()
+
+            def fake_resolve(segment, cache_dir, **kwargs):
+                captured['cache'] = Path(cache_dir)
+                captured['width'] = kwargs.get('width')
+                captured['height'] = kwargs.get('height')
+                return req
+
+            logger = SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None)
+            with patch('pipeline.steps.ai_vision.build_ai_analyzer', fake_build):
+                with patch('pipeline.steps.ai_vision.resolve_imagery_request', fake_resolve):
+                    AIVisionStep(batch_limit=10).run(cfg, logger)
+            self.assertEqual(captured['provider'], 'noop')
+            self.assertTrue(not captured['overrides'])
+            self.assertEqual(captured['cache'], cfg.cache_dir / 'vision')
+            self.assertEqual(captured['width'], 320)
+            self.assertEqual(captured['height'], 240)
+
+    def test_failed_call_is_not_marked_done_and_is_retried(self):
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            cfg = _vision_fixture(tmp_path, [
+                {'segment_id': 'a', 'needs_ai': True, 'ai_surface_class': None, 'ai_vision_version': None, 'geometry': Point(14.0, 45.0)},
+            ])
+            class Req: pass
+            req = Req()
+            req.image_path = tmp_path / 'x.jpg'
+            req.meta_path = tmp_path / 'x.meta.json'
+            req.image_path.write_bytes(b'x')
+            req.meta_path.write_text('{}')
+
+            class FailAnalyzer(DummyAnalyzer):
+                def classify_segment(self, segment, context=None):
+                    from pipeline.ai.base import AIClassification
+                    return AIClassification(
+                        label=None,
+                        confidence=None,
+                        rationale='vision backend failed: key=super-secret-key',
+                        provider='poke_vision',
+                        raw={
+                            'vision_backend_error': 'boom key=super-secret-key',
+                            'fallback': 'none',
+                            'image_meta': {'url': 'https://maps.example/static?key=super-secret-key', 'cache_hit': False},
+                        },
+                    )
+
+            logger = SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None)
+            with patch('pipeline.steps.ai_vision.build_ai_analyzer', lambda *a, **k: FailAnalyzer()):
+                with patch('pipeline.steps.ai_vision.resolve_imagery_request', lambda *a, **k: req):
+                    AIVisionStep(batch_limit=10).run(cfg, logger)
+            stored = cfg.classified_geojson.read_text(encoding='utf-8')
+            self.assertNotIn('super-secret-key', stored)
+            out = gpd.read_file(cfg.classified_geojson)
+            version = out.loc[0, 'ai_vision_version']
+            self.assertTrue(version is None or str(version) in {'', 'None', 'nan'})
+            self.assertEqual(out.loc[0, 'ai_rationale'], 'vision_backend_error')
+
+            retry = RecordingAnalyzer()
+            with patch('pipeline.steps.ai_vision.build_ai_analyzer', lambda *a, **k: retry):
+                with patch('pipeline.steps.ai_vision.resolve_imagery_request', lambda *a, **k: req):
+                    again = AIVisionStep(batch_limit=10).run(cfg, logger, force=False)
+            self.assertEqual(retry.calls, ['a'])
+            self.assertEqual(again.details['processed_segments'], 1)
+            retried = gpd.read_file(cfg.classified_geojson)
+            self.assertEqual(retried.loc[0, 'ai_surface_class'], 'sand')
+
+    def test_token_budget_stops_later_segments(self):
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            cfg = _vision_fixture(tmp_path, [
+                {'segment_id': name, 'needs_ai': True, 'ai_surface_class': None, 'ai_vision_version': None, 'geometry': Point(14.0 + offset, 45.0)}
+                for offset, name in enumerate(('a', 'b', 'c'))
+            ])
+            cfg.ai_budget_max_tokens = 150
+            class Req: pass
+            req = Req()
+            req.image_path = tmp_path / 'x.jpg'
+            req.meta_path = tmp_path / 'x.meta.json'
+            req.image_path.write_bytes(b'x')
+            req.meta_path.write_text('{}')
+            analyzer = RecordingAnalyzer()
+            logger = SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None)
+            with patch('pipeline.steps.ai_vision.build_ai_analyzer', lambda *a, **k: analyzer):
+                with patch('pipeline.steps.ai_vision.resolve_imagery_request', lambda *a, **k: req):
+                    result = AIVisionStep(batch_limit=10).run(cfg, logger)
+            self.assertEqual(analyzer.calls, ['a', 'b'])
+            self.assertTrue(result.details['stopped_for_budget'])
+            self.assertEqual(result.details['tokens_used'], 200)
+            self.assertEqual(result.details['processed_segments'], 2)
+
+    def test_zero_usd_budget_stops_before_any_call(self):
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            cfg = _vision_fixture(tmp_path, [
+                {'segment_id': 'a', 'needs_ai': True, 'ai_surface_class': None, 'ai_vision_version': None, 'geometry': Point(14.0, 45.0)},
+            ])
+            cfg.ai_budget_max_usd = 0
+            class Req: pass
+            req = Req()
+            req.image_path = tmp_path / 'x.jpg'
+            req.meta_path = tmp_path / 'x.meta.json'
+            req.image_path.write_bytes(b'x')
+            req.meta_path.write_text('{}')
+            analyzer = RecordingAnalyzer()
+            logger = SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None)
+            with patch('pipeline.steps.ai_vision.build_ai_analyzer', lambda *a, **k: analyzer):
+                with patch('pipeline.steps.ai_vision.resolve_imagery_request', lambda *a, **k: req):
+                    result = AIVisionStep(batch_limit=10).run(cfg, logger)
+            self.assertEqual(analyzer.calls, [])
+            self.assertTrue(result.details['stopped_for_budget'])
+            self.assertEqual(result.details['processed_segments'], 0)
+
+
 if __name__ == '__main__':
     unittest.main()

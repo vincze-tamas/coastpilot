@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 import requests
 
+from ..redaction import redact_secrets, strip_secret_query
 from ..vision.imagery import download_segment_satellite_image
 from .base import AIClassification
 
@@ -84,7 +85,45 @@ def _extract_gemini_usage(data: dict[str, Any], parsed: dict[str, Any]) -> dict[
     return None
 
 
+def _scrub_image_meta(image_meta: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(image_meta, dict):
+        return {}
+    cleaned = dict(image_meta)
+    if cleaned.get("url"):
+        cleaned["url"] = redact_secrets(str(cleaned["url"]))
+    return cleaned
+
+
+def _scrub_classification(classification: AIClassification, *, secrets: list[str] | None = None) -> AIClassification:
+    raw = dict(classification.raw or {})
+    if raw.get("endpoint"):
+        raw["endpoint"] = redact_secrets(strip_secret_query(str(raw["endpoint"])), secrets)
+    if isinstance(raw.get("image_meta"), dict):
+        raw["image_meta"] = _scrub_image_meta(raw["image_meta"])
+    if raw.get("vision_backend_error"):
+        raw["vision_backend_error"] = redact_secrets(str(raw["vision_backend_error"]), secrets)
+    rationale = classification.rationale or ""
+    if classification.label in (None, ""):
+        lowered = rationale.lower()
+        if raw.get("vision_backend_error"):
+            rationale = "vision_backend_error"
+        elif "not configured" in lowered or "no ai provider" in lowered:
+            rationale = "ai_not_configured"
+        else:
+            rationale = "ai_call_failed"
+    else:
+        rationale = redact_secrets(rationale, secrets)
+    return AIClassification(
+        label=classification.label,
+        confidence=classification.confidence,
+        rationale=rationale,
+        provider=classification.provider,
+        raw=raw,
+    )
+
+
 def _append_gemini_usage_log(*, segment_id: str | None, model: str | None, endpoint: str, usage: dict[str, Any], response: dict[str, Any], parsed: dict[str, Any]) -> None:
+    endpoint = redact_secrets(strip_secret_query(endpoint))
     path = _gemini_usage_log_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     cumulative = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
@@ -607,13 +646,11 @@ class PokeVisionProvider:
         api_key = self._api_key()
         if not api_key:
             raise ValueError("Gemini vision requires an API key")
-        endpoint = self._endpoint().rstrip("/")
+        endpoint = strip_secret_query(self._endpoint().rstrip("/")).split("?", 1)[0]
         if "/models/" not in endpoint:
             endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        if endpoint.endswith(":generateContent"):
-            url = f"{endpoint}?key={api_key}" if "key=" not in endpoint else endpoint
-        else:
-            url = f"{endpoint}:generateContent?key={api_key}"
+        url = endpoint if endpoint.endswith(":generateContent") else f"{endpoint}:generateContent"
+        headers = {"x-goog-api-key": api_key}
         payload = {
             "contents": [
                 {
@@ -648,7 +685,7 @@ class PokeVisionProvider:
                 },
             },
         }
-        response, retries_used, latency_ms = _post_with_retry(url, json_payload=payload, timeout=self.timeout_seconds, max_retries=self.max_retries, retry_backoff_seconds=self.retry_backoff_seconds)
+        response, retries_used, latency_ms = _post_with_retry(url, json_payload=payload, headers=headers, timeout=self.timeout_seconds, max_retries=self.max_retries, retry_backoff_seconds=self.retry_backoff_seconds)
         data = response.json()
         candidates = data.get("candidates") or []
         content = ""
@@ -669,50 +706,68 @@ class PokeVisionProvider:
             )
             classification.raw["usage"] = usage
         classification.raw.update({"endpoint": url, "model": model, "gemini": data, "retries_used": retries_used, "latency_ms": latency_ms, "request_id": str(uuid.uuid4())})
-        return classification
+        return _scrub_classification(classification, secrets=[api_key])
 
     def classify_segment(self, segment: dict[str, Any], context: dict[str, Any] | None = None) -> AIClassification:
         logger = context.get("logger") if context else None
-        image_meta = download_segment_satellite_image(
-            segment,
-            self.image_cache_dir,
-            logger=logger,
-            width=self.image_width,
-            height=self.image_height,
-            zoom=self.image_zoom,
-            extent_m=self.image_extent_m,
-            force=False,
-        )
+        secrets = [self._api_key() or ""]
+        image_meta: dict[str, Any] = {}
         try:
+            image_meta = _scrub_image_meta(download_segment_satellite_image(
+                segment,
+                self.image_cache_dir,
+                logger=logger,
+                width=self.image_width,
+                height=self.image_height,
+                zoom=self.image_zoom,
+                extent_m=self.image_extent_m,
+                force=False,
+            ))
             model = self._resolved_model()
             if not model:
-                return AIClassification(
+                result = AIClassification(
                     label=None,
                     confidence=None,
                     rationale="vision model not configured",
                     provider=self.name,
                     raw={"image_meta": image_meta, "fallback": "none"},
                 )
-            endpoint = self._endpoint().lower()
-            if "generativelanguage.googleapis.com" in endpoint or str(model).lower().startswith("gemini"):
-                return self._call_gemini(segment, image_meta, context=context)
-            if "openai" in endpoint or endpoint.endswith("/responses") or str(model).lower().startswith(("gpt-", "o1", "o3")):
-                return self._call_openai_compatible(segment, image_meta, context=context)
-            return self._call_ollama(segment, image_meta, context=context)
+            else:
+                endpoint = self._endpoint().lower()
+                if "generativelanguage.googleapis.com" in endpoint or str(model).lower().startswith("gemini"):
+                    result = self._call_gemini(segment, image_meta, context=context)
+                elif "openai" in endpoint or endpoint.endswith("/responses") or str(model).lower().startswith(("gpt-", "o1", "o3")):
+                    result = self._call_openai_compatible(segment, image_meta, context=context)
+                else:
+                    result = self._call_ollama(segment, image_meta, context=context)
+            return _scrub_classification(result, secrets=secrets)
         except Exception as exc:
-            if self.allow_heuristic_fallback:
+            safe = redact_secrets(str(exc), secrets)
+            if logger is not None:
+                logger.warning("Vision backend failed for %s: %s", segment.get("segment_id"), safe)
+            if self.allow_heuristic_fallback and image_meta.get("image_path"):
                 fallback = _heuristic_image_classification(Path(image_meta["image_path"]), segment)
-                fallback.rationale = f"{fallback.rationale}; vision backend failed: {exc}"
-                fallback.raw["image_meta"] = image_meta
-                fallback.raw["vision_backend_error"] = str(exc)
-                fallback.raw["fallback"] = "heuristic"
-                return fallback
+                return _scrub_classification(
+                    AIClassification(
+                        label=fallback.label,
+                        confidence=fallback.confidence,
+                        rationale=f"{fallback.rationale or ''}; vision_backend_error",
+                        provider=fallback.provider,
+                        raw={
+                            **dict(fallback.raw or {}),
+                            "image_meta": image_meta,
+                            "vision_backend_error": safe,
+                            "fallback": "heuristic",
+                        },
+                    ),
+                    secrets=secrets,
+                )
             return AIClassification(
                 label=None,
                 confidence=None,
-                rationale=f"vision backend failed: {exc}",
+                rationale="vision_backend_error",
                 provider=self.name,
-                raw={"image_meta": image_meta, "vision_backend_error": str(exc), "fallback": "none"},
+                raw={"image_meta": image_meta, "vision_backend_error": safe, "fallback": "none"},
             )
 
     def classify_batch(self, segments: list[dict[str, Any]], context: dict[str, Any] | None = None) -> list[AIClassification]:

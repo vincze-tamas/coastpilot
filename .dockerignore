@@ -1,0 +1,13 @@
+.git
+.venv
+**/__pycache__
+*.pyc
+cache
+logs
+public
+data/*.geojson
+data/manifest_*.json
+data/gold_*.csv
+*.log
+.env
+.DS_Store
