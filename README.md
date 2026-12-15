@@ -91,7 +91,7 @@ python scripts/run_demo.py --online --ai-provider noop
 python scripts/run_demo.py --online --ai-provider poke_vision --vision-limit 10 --ai-budget-max-usd 0.50
 ```
 
-`GEMINI_API_KEY` is sent as the `x-goog-api-key` header. `OPENAI_API_KEY` is a bearer token. A local Ollama endpoint is `BEACH_MAP_VISION_ENDPOINT` (default `http://127.0.0.1:11434/api/chat`). Leaving `BEACH_MAP_AI_PROVIDER` empty keeps `run_pipeline.py` on `noop`; the demo script defaults to `local_heuristic` unless you pass `--ai-provider` or set that variable.
+`GEMINI_API_KEY` is sent as the `x-goog-api-key` header. `OPENAI_API_KEY` is a bearer token. A local Ollama endpoint is `BEACH_MAP_VISION_ENDPOINT` (default `http://127.0.0.1:11434/api/chat`). Leaving `BEACH_MAP_AI_PROVIDER` empty keeps `run_pipeline.py` on `noop`. The offline demo always uses `local_heuristic` unless you pass `--ai-provider`. `--online` uses that flag, then `BEACH_MAP_AI_PROVIDER`, then `local_heuristic`. Switching mode or provider in the same directory rebuilds the OSM extract and the classified segments.
 
 Project root is `--project-root`, then `COASTPILOT_ROOT`, then `/opt/apps/coastpilot` when that directory exists, otherwise the working directory.
 

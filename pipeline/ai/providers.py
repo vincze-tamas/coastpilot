@@ -59,17 +59,53 @@ def _usage_int(data: dict[str, Any], *keys: str) -> int | None:
     return None
 
 
-def _normalize_gemini_usage(usage: Any) -> dict[str, Any] | None:
-    if not isinstance(usage, dict):
+def normalize_token_usage(payload: Any) -> dict[str, Any] | None:
+    """Read Gemini, OpenAI chat, and OpenAI responses usage into one shape."""
+    if not isinstance(payload, dict):
         return None
-    prompt_tokens = _usage_int(usage, "promptTokenCount", "prompt_tokens", "promptTokens")
-    completion_tokens = _usage_int(usage, "candidatesTokenCount", "completion_tokens", "completionTokens", "candidateTokenCount")
-    total_tokens = _usage_int(usage, "totalTokenCount", "total_tokens", "totalTokens")
+    source = payload.get("usage") if isinstance(payload.get("usage"), dict) else payload
+    if not isinstance(source, dict):
+        return None
+    prompt_tokens = _usage_int(source, "promptTokenCount", "prompt_tokens", "promptTokens", "input_tokens", "inputTokens")
+    completion_tokens = _usage_int(
+        source,
+        "candidatesTokenCount",
+        "completion_tokens",
+        "completionTokens",
+        "candidateTokenCount",
+        "output_tokens",
+        "outputTokens",
+    )
+    total_tokens = _usage_int(source, "totalTokenCount", "total_tokens", "totalTokens")
     if prompt_tokens is None and completion_tokens is None and total_tokens is None:
         return None
     if total_tokens is None and prompt_tokens is not None and completion_tokens is not None:
         total_tokens = prompt_tokens + completion_tokens
-    return {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "total_tokens": total_tokens}
+    return {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "total_tokens": int(total_tokens or 0)}
+
+
+def token_total_from_raw(raw: dict[str, Any] | None) -> int:
+    """Total tokens reported on a classification, including nested provider payloads."""
+    if not isinstance(raw, dict):
+        return 0
+    candidates: list[Any] = [raw]
+    for key in ("usage", "openai", "responses", "ollama", "gemini"):
+        value = raw.get(key)
+        if isinstance(value, dict):
+            candidates.append(value)
+            nested = value.get("usage")
+            if isinstance(nested, dict):
+                candidates.append(nested)
+    best = 0
+    for candidate in candidates:
+        usage = normalize_token_usage(candidate)
+        if usage and usage.get("total_tokens"):
+            best = max(best, int(usage["total_tokens"]))
+    return best
+
+
+def _normalize_gemini_usage(usage: Any) -> dict[str, Any] | None:
+    return normalize_token_usage(usage)
 
 
 def _extract_gemini_usage(data: dict[str, Any], parsed: dict[str, Any]) -> dict[str, Any] | None:
@@ -626,6 +662,9 @@ class PokeVisionProvider:
                             content += part.get("text", "")
             parsed = _validate_structured_output(_parse_llm_json(content))
             classification = self._normalize_result(parsed, provider=self.name, image_meta=image_meta)
+            usage = normalize_token_usage(data)
+            if usage:
+                classification.raw["usage"] = usage
             classification.raw.update({"endpoint": endpoint, "model": model, "responses": data, "retries_used": retries_used, "latency_ms": latency_ms, "request_id": str(uuid.uuid4())})
             return classification
         if not endpoint.endswith("/chat/completions"):
@@ -635,6 +674,9 @@ class PokeVisionProvider:
         content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
         parsed = _validate_structured_output(_parse_llm_json(content))
         classification = self._normalize_result(parsed, provider=self.name, image_meta=image_meta)
+        usage = normalize_token_usage(data)
+        if usage:
+            classification.raw["usage"] = usage
         classification.raw.update({"endpoint": endpoint, "model": model, "openai": data, "retries_used": retries_used, "latency_ms": latency_ms, "request_id": str(uuid.uuid4())})
         return classification
 

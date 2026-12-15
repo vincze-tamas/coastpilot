@@ -55,6 +55,18 @@ def _text(value, default=""):
     return redact_secrets(str(value))
 
 
+def _embed_json(payload: dict) -> str:
+    """Serialize JSON so it cannot close the surrounding script element."""
+    text = json.dumps(payload, allow_nan=False)
+    return (
+        text.replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 def _band(score: float, explicit) -> str:
     if not _missing(explicit):
         return str(explicit)
@@ -154,16 +166,24 @@ const geojson = __GEOJSON__;
 const map = L.map('map');
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19, attribution:'&copy; OpenStreetMap'}).addTo(map);
 let layer;
+function esc(value){
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 function popup(p){
   const length = p.segment_length_m == null ? 'n/a' : Number(p.segment_length_m).toFixed(1) + ' m';
-  return '<b>' + (p.segment_id || 'segment') + '</b><br>'
-    + 'Surface: ' + (p.label || 'n/a') + '<br>'
+  return '<b>' + esc(p.segment_id || 'segment') + '</b><br>'
+    + 'Surface: ' + esc(p.label || 'n/a') + '<br>'
     + 'Confidence: ' + Number(p.confidence || 0).toFixed(2) + '<br>'
     + 'Rock score: ' + Number(p.recommendation_score || 0).toFixed(2) + '<br>'
-    + 'Band: ' + (p.recommendation_band || 'n/a') + '<br>'
-    + 'Length: ' + length + '<br>'
-    + 'OSM surface: ' + (p.surface_class || 'n/a') + '<br>'
-    + 'Note: ' + (p.rationale || '');
+    + 'Band: ' + esc(p.recommendation_band || 'n/a') + '<br>'
+    + 'Length: ' + esc(length) + '<br>'
+    + 'OSM surface: ' + esc(p.surface_class || 'n/a') + '<br>'
+    + 'Note: ' + esc(p.rationale || '');
 }
 function redraw(){
  const label=document.getElementById('label').value;
@@ -195,7 +215,7 @@ redraw();
 
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
-    rendered = html.replace("__LEGEND__", legend).replace("__GEOJSON__", json.dumps(fc, allow_nan=False))
+    rendered = html.replace("__LEGEND__", legend).replace("__GEOJSON__", _embed_json(fc))
     out.write_text(rendered, encoding="utf-8")
     print(f"Wrote map HTML to {out}")
     return 0

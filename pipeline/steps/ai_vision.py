@@ -10,6 +10,7 @@ import pandas as pd
 
 from ..ai.base import AIClassification
 from ..ai.factory import build_ai_analyzer
+from ..ai.providers import token_total_from_raw
 from ..config import PipelineConfig
 from ..osm import load_geojson, save_geojson
 from ..recommendation import preference_score, recommendation_band
@@ -75,20 +76,9 @@ def _image_meta(classification: AIClassification) -> dict[str, Any]:
 
 
 def _tokens_for_call(classification: AIClassification, fallback_tokens: int) -> int:
-    usage = (classification.raw or {}).get("usage")
-    if isinstance(usage, dict):
-        total = usage.get("total_tokens")
-        if total is None:
-            try:
-                total = int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0)
-            except (TypeError, ValueError):
-                total = 0
-        try:
-            total = int(total or 0)
-        except (TypeError, ValueError):
-            total = 0
-        if total > 0:
-            return total
+    total = token_total_from_raw(classification.raw)
+    if total > 0:
+        return total
     provider = str(classification.provider or "").strip().lower()
     if provider in _FREE_AI_PROVIDERS:
         return 0

@@ -374,6 +374,54 @@ class TestAIVisionFixes(unittest.TestCase):
             self.assertTrue(result.details['stopped_for_budget'])
             self.assertEqual(result.details['processed_segments'], 0)
 
+    def test_openai_usage_formats_stop_the_budget_before_the_next_call(self):
+        from pipeline.ai.base import AIClassification
+        formats = {
+            'chat': {'openai': {'usage': {'prompt_tokens': 4000, 'completion_tokens': 1000, 'total_tokens': 5000}}, 'endpoint': 'https://api.openai.com/v1/chat/completions'},
+            'responses': {'responses': {'usage': {'input_tokens': 4000, 'output_tokens': 1000, 'total_tokens': 5000}}, 'endpoint': 'https://api.openai.com/v1/responses'},
+        }
+        for name, raw_usage in formats.items():
+            with self.subTest(format=name):
+                from tempfile import TemporaryDirectory
+                with TemporaryDirectory() as td:
+                    tmp_path = Path(td)
+                    cfg = _vision_fixture(tmp_path, [
+                        {'segment_id': 'a', 'needs_ai': True, 'ai_surface_class': None, 'ai_vision_version': None, 'geometry': Point(14.0, 45.0)},
+                        {'segment_id': 'b', 'needs_ai': True, 'ai_surface_class': None, 'ai_vision_version': None, 'geometry': Point(14.1, 45.1)},
+                    ])
+                    cfg.ai_budget_max_tokens = 5000
+                    cfg.ai_max_output_tokens = 384
+
+                    class OpenAIUsageAnalyzer(DummyAnalyzer):
+                        def __init__(self):
+                            self.calls = []
+
+                        def classify_segment(self, segment, context=None):
+                            self.calls.append(segment.get('segment_id'))
+                            return AIClassification(
+                                label='sand',
+                                confidence=0.9,
+                                rationale='ok',
+                                provider='poke_vision',
+                                raw={'image_meta': {'cache_hit': True}, **raw_usage},
+                            )
+
+                    class Req: pass
+                    req = Req()
+                    req.image_path = tmp_path / 'x.jpg'
+                    req.meta_path = tmp_path / 'x.meta.json'
+                    req.image_path.write_bytes(b'x')
+                    req.meta_path.write_text('{}')
+                    analyzer = OpenAIUsageAnalyzer()
+                    logger = SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None)
+                    with patch('pipeline.steps.ai_vision.build_ai_analyzer', lambda *a, **k: analyzer):
+                        with patch('pipeline.steps.ai_vision.resolve_imagery_request', lambda *a, **k: req):
+                            result = AIVisionStep(batch_limit=10).run(cfg, logger)
+                    self.assertEqual(analyzer.calls, ['a'])
+                    self.assertEqual(result.details['tokens_used'], 5000)
+                    self.assertTrue(result.details['stopped_for_budget'])
+                    self.assertEqual(result.details['processed_segments'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

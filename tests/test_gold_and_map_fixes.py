@@ -44,6 +44,45 @@ class TestMapColors(unittest.TestCase):
             self.assertIn("Rock recommendations only", html)
             self.assertIn("seg_1", html)
 
+    def test_model_text_stays_inert_in_popup_and_embedded_json(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "in.geojson"
+            output = root / "map.html"
+            payload = "</script><img src=x onerror=alert(1)>"
+            gdf = gpd.GeoDataFrame(
+                [{
+                    "segment_id": payload,
+                    "ai_surface_class": "rock",
+                    "ai_confidence": 0.9,
+                    "ai_rationale": payload,
+                    "rock_preference_score": 0.9,
+                    "geometry": Point(13.91, 44.77),
+                }],
+                geometry="geometry",
+                crs="EPSG:4326",
+            )
+            gdf.to_file(source, driver="GeoJSON")
+            proc = subprocess.run(
+                [sys.executable, "scripts/build_map_ui.py", "--input", str(source), "--output", str(output)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            html = output.read_text(encoding="utf-8")
+            start = html.index("const geojson = ")
+            end = html.index("const map", start)
+            embedded = html[start:end]
+            self.assertNotIn("</script>", embedded)
+            self.assertNotIn("<img", embedded)
+            self.assertIn("\\u003c/script\\u003e", embedded)
+            self.assertIn("\\u003cimg", embedded)
+            self.assertIn("function esc(value)", html)
+            popup = html[html.index("function popup"): html.index("function redraw")]
+            self.assertIn("esc(p.rationale", popup)
+            self.assertIn("esc(p.segment_id", popup)
+
 
 class TestGoldSampleDedup(unittest.TestCase):
     def test_fillup_does_not_repeat_segment_ids(self):

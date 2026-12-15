@@ -8,6 +8,7 @@ public/
 data/backups/
 data/*.geojson
 data/manifest_*.json
+data/demo_run.json
 data/test_*.json
 data/test_*.svg
 gemini_usage.log
