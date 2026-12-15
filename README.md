@@ -62,7 +62,7 @@ cp .env.example .env
 python scripts/run_demo.py
 ```
 
-That one command runs the bundled southern Istria sample (near Rt Kamenjak, bbox `13.898,44.767,13.908,44.775`) with `--ai-provider local_heuristic` and no paid API key. It writes `public/coastpilot_map.html`: a Leaflet map with a surface legend, confidence and rock-score filters, a rock-recommendation toggle, and segment popups.
+That one command runs the bundled southern Istria sample (near Rt Kamenjak, bbox `13.898,44.767,13.908,44.775`) with `--ai-provider local_heuristic` and no paid API key. It writes `demo/public/coastpilot_map.html`: a Leaflet map with a surface legend, confidence and rock-score filters, a rock-recommendation toggle, and segment popups. Demo files stay under `demo/` and do not replace `data/raw_osm.geojson` or other pipeline outputs.
 
 Open the HTML file in a browser. Tiles and Leaflet load from the network; the segment data is embedded.
 
@@ -70,13 +70,13 @@ Open the HTML file in a browser. Tiles and Leaflet load from the network; the se
 
 ```sh
 docker build -t coastpilot .
-docker run --rm -v "$PWD/data:/app/data" -v "$PWD/public:/app/public" coastpilot
+docker run --rm -v "$PWD/demo:/app/demo" coastpilot
 ```
 
 The image default is the same offline demo. Pass extra arguments to override it:
 
 ```sh
-docker run --rm -v "$PWD/data:/app/data" -v "$PWD/public:/app/public" --env-file .env \
+docker run --rm -v "$PWD/demo:/app/demo" --env-file .env \
   coastpilot python scripts/run_demo.py --online --ai-provider poke_vision --vision-limit 10 --ai-budget-max-usd 0.5
 ```
 
@@ -91,7 +91,7 @@ python scripts/run_demo.py --online --ai-provider noop
 python scripts/run_demo.py --online --ai-provider poke_vision --vision-limit 10 --ai-budget-max-usd 0.50
 ```
 
-`GEMINI_API_KEY` is sent as the `x-goog-api-key` header. `OPENAI_API_KEY` is a bearer token. A local Ollama endpoint is `BEACH_MAP_VISION_ENDPOINT` (default `http://127.0.0.1:11434/api/chat`). Leaving `BEACH_MAP_AI_PROVIDER` empty keeps `run_pipeline.py` on `noop`. The offline demo always uses `local_heuristic` unless you pass `--ai-provider`. `--online` uses that flag, then `BEACH_MAP_AI_PROVIDER`, then `local_heuristic`. Switching mode or provider in the same directory rebuilds the OSM extract and the classified segments.
+`GEMINI_API_KEY` is sent as the `x-goog-api-key` header. `OPENAI_API_KEY` is a bearer token. A local Ollama endpoint is `BEACH_MAP_VISION_ENDPOINT` (default `http://127.0.0.1:11434/api/chat`). Leaving `BEACH_MAP_AI_PROVIDER` empty keeps `run_pipeline.py` on `noop`. The offline demo always uses `local_heuristic` unless you pass `--ai-provider`. `--online` uses that flag, then `BEACH_MAP_AI_PROVIDER`, then `local_heuristic`. Switching demo mode or provider rebuilds the OSM extract and classified segments inside `demo/`. `--force` offline recopies the bundled fixture and does not call Overpass.
 
 Project root is `--project-root`, then `COASTPILOT_ROOT`, then `/opt/apps/coastpilot` when that directory exists, otherwise the working directory.
 

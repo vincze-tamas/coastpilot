@@ -12,6 +12,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-# Offline Istria demo: heuristic labels and public/coastpilot_map.html.
-# Mount ./data and ./public to keep artifacts on the host.
+# Offline Istria demo writes demo/public/coastpilot_map.html.
+# Mount ./demo to keep those artifacts on the host. Pipeline data/ is not used.
 CMD ["python", "scripts/run_demo.py"]
