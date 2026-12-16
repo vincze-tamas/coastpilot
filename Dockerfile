@@ -10,8 +10,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+# Tracked runtime inputs only. Generated data/ and demo/ stay out of the image.
+COPY run_pipeline.py .
+COPY pipeline ./pipeline
+COPY scripts ./scripts
+COPY tools ./tools
+COPY fixtures ./fixtures
 
-# Offline Istria demo writes demo/public/coastpilot_map.html.
-# Mount ./demo to keep those artifacts on the host. Pipeline data/ is not used.
+# Offline Istria demo writes demo/public/coastpilot_map.html at runtime.
+# Mount ./demo to keep those artifacts on the host.
 CMD ["python", "scripts/run_demo.py"]
