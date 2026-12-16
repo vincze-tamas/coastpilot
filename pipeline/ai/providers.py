@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import subprocess
 import time
@@ -27,20 +28,39 @@ GEMINI_USAGE_LOG_FILENAME = "gemini_usage.log"
 
 
 def _jsonable(value):
-    if value is None:
-        return None
-    if isinstance(value, (str, int, float, bool)):
+    if value is None or isinstance(value, (str, int, float, bool)):
         return value
+    if isinstance(value, logging.Logger):
+        return None
+    geo = getattr(value, "__geo_interface__", None)
+    if isinstance(geo, dict) and "type" in geo:
+        return _jsonable(dict(geo))
     if hasattr(value, "item"):
         try:
             return value.item()
         except Exception:
             pass
     if isinstance(value, dict):
-        return {str(k): _jsonable(v) for k, v in value.items()}
+        return {str(key): _jsonable(item) for key, item in value.items()}
     if isinstance(value, (list, tuple, set)):
-        return [_jsonable(v) for v in value]
+        return [_jsonable(item) for item in value]
     return str(value)
+
+
+def _outbound_context(context: dict[str, Any] | None) -> dict[str, Any]:
+    """JSON-ready context. The logger stays with the caller and is not sent."""
+    if not context:
+        return {}
+    visible = {
+        key: value
+        for key, value in context.items()
+        if key != "logger" and not isinstance(value, logging.Logger)
+    }
+    return _jsonable(visible)
+
+
+def _outbound_segment(segment: dict[str, Any]) -> dict[str, Any]:
+    return _jsonable(segment)
 
 
 def _gemini_usage_log_path() -> Path:
@@ -432,7 +452,10 @@ class LocalCommandAIAnalyzer:
     name: str = "local_command"
 
     def classify_segment(self, segment: dict[str, Any], context: dict[str, Any] | None = None) -> AIClassification:
-        payload = json.dumps({"segment": segment, "context": context or {}}, ensure_ascii=False)
+        payload = json.dumps(
+            {"segment": _outbound_segment(segment), "context": _outbound_context(context)},
+            ensure_ascii=False,
+        )
         result = subprocess.run(
             self.command,
             input=payload,
@@ -487,8 +510,8 @@ class HttpAIAnalyzer:
     def classify_segment(self, segment: dict[str, Any], context: dict[str, Any] | None = None) -> AIClassification:
         payload = {
             "model": self.model,
-            "segment": segment,
-            "context": context or {},
+            "segment": _outbound_segment(segment),
+            "context": _outbound_context(context),
         }
         response = requests.post(
             self.endpoint,
