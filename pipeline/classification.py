@@ -49,6 +49,27 @@ def _extract_beaches(raw: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     return beaches
 
 
+def _blank(value: object) -> bool:
+    if value is None:
+        return True
+    try:
+        if pd.isna(value):
+            return True
+    except (TypeError, ValueError):
+        return False
+    return False
+
+
+def _clean_id(value: object) -> Optional[int]:
+    if _blank(value):
+        return None
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return value  # type: ignore[return-value]
+
+
 def classify_segments(
     raw_path: Path,
     segments_path: Path,
@@ -66,32 +87,45 @@ def classify_segments(
     raw = load_geojson(raw_path)
 
     segments_proj = segments.to_crs(PROJECTED_CRS)
-    beaches = _extract_beaches(raw).to_crs(PROJECTED_CRS)
+    beaches = _extract_beaches(raw)
+    if not beaches.empty:
+        beaches = beaches.to_crs(PROJECTED_CRS)
 
-    beach_rows = list(beaches.itertuples())
-    classified_labels: list[Optional[str]] = []
-    needs_ai_flags: list[bool] = []
-    matched_ids: list[Optional[int]] = []
+    surface_values: list[Optional[str]] = [None] * len(segments)
+    needs_ai_flags: list[bool] = [True] * len(segments)
+    matched_ids: list[Optional[int]] = [None] * len(segments)
 
-    for seg in segments_proj.itertuples():
-        midpoint = seg.geometry.interpolate(0.5, normalized=True)
-        matched = None
-        for beach in beach_rows:
-            dist = midpoint.distance(beach.geometry)
-            if dist <= config.match_distance_m:
-                matched = beach
-                break
-        if matched is None:
-            classified_labels.append(None)
-            needs_ai_flags.append(True)
-            matched_ids.append(None)
-            continue
-        surface_class = getattr(matched, "surface_class", None)
-        classified_labels.append(surface_class)
-        needs_ai_flags.append(not bool(surface_class))
-        matched_ids.append(getattr(matched, "osm_id", None))
+    if not beaches.empty and not segments_proj.empty:
+        midpoints = segments_proj.geometry.interpolate(0.5, normalized=True).reset_index(drop=True)
+        left = gpd.GeoDataFrame(
+            {"_row": list(range(len(midpoints)))},
+            geometry=midpoints,
+            crs=PROJECTED_CRS,
+        )
+        right = beaches.reset_index(drop=True)
+        columns = ["geometry", "surface_class"]
+        if "osm_id" in right.columns:
+            columns.append("osm_id")
+        joined = gpd.sjoin_nearest(
+            left,
+            right[columns],
+            how="left",
+            max_distance=float(config.match_distance_m),
+            distance_col="match_distance_m",
+        )
+        joined = joined.sort_values("match_distance_m", na_position="last")
+        joined = joined.loc[~joined.index.duplicated(keep="first")]
+        for _, match in joined.iterrows():
+            position = int(match["_row"])
+            distance = match.get("match_distance_m")
+            if _blank(distance):
+                continue
+            surface = match.get("surface_class")
+            surface_values[position] = None if _blank(surface) else str(surface)
+            needs_ai_flags[position] = not bool(surface_values[position])
+            matched_ids[position] = _clean_id(match.get("osm_id")) if "osm_id" in joined.columns else None
 
-    segments["surface_class"] = classified_labels
+    segments["surface_class"] = surface_values
     segments["needs_ai"] = needs_ai_flags
     segments["matched_beach_osm_id"] = matched_ids
     segments["pipeline_version"] = config.version

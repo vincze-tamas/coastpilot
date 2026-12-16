@@ -1,18 +1,28 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import hmac
 import ipaddress
 import os
 from pathlib import Path
 from typing import Optional
 
 import pandas as pd
-from flask import Flask, abort, redirect, render_template_string, request, send_file, url_for
+from flask import Flask, Response, abort, redirect, render_template_string, request, url_for
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 INPUT_CSV = Path(os.getenv("COASTPILOT_LABEL_INPUT", str(PROJECT_ROOT / "data" / "gold_istria_sample_ai_only.csv")))
 OUTPUT_CSV = Path(os.getenv("COASTPILOT_LABEL_OUTPUT", str(PROJECT_ROOT / "data" / "gold_istria_sample_ai_only_labeled.csv")))
 APP_TOKEN = os.getenv("COASTPILOT_LABEL_TOKEN", "")
+IMAGE_CACHE_DIR = Path(os.getenv("COASTPILOT_IMAGE_CACHE", str(PROJECT_ROOT / "cache"))).resolve()
+ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+IMAGE_MIME_TYPES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
 LABEL_COLUMN = os.getenv("COASTPILOT_LABEL_COLUMN", "gold_label")
 CONFIDENCE_COLUMN = os.getenv("COASTPILOT_CONFIDENCE_COLUMN", "gold_confidence")
 NOTE_COLUMN = os.getenv("COASTPILOT_NOTE_COLUMN", "reviewer_note")
@@ -30,12 +40,65 @@ META_FIELDS = [
 app = Flask(__name__)
 
 
+def _provided_token() -> str:
+    return str(
+        request.headers.get("X-Label-Token")
+        or request.cookies.get("label_token")
+        or request.args.get("token")
+        or ""
+    )
+
+
 def _check_token() -> None:
     if not APP_TOKEN:
         return
-    token = request.args.get("token", "") or request.headers.get("X-Label-Token", "")
-    if token != APP_TOKEN:
+    provided = _provided_token().encode("utf-8")
+    expected = str(APP_TOKEN).encode("utf-8")
+    if not hmac.compare_digest(provided, expected):
         abort(403)
+
+
+def _has_image_magic(path: Path) -> bool:
+    try:
+        with path.open("rb") as handle:
+            content = handle.read(64)
+    except OSError:
+        return False
+    if len(content) < 12:
+        return False
+    head = content.lstrip()[:32].lower()
+    if head.startswith((b"<!doctype", b"<html", b"<?xml", b"{", b"[")):
+        return False
+    if content.startswith(b"\xff\xd8\xff"):
+        return True
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if content.startswith((b"GIF87a", b"GIF89a")):
+        return True
+    return len(content) >= 12 and content.startswith(b"RIFF") and content[8:12] == b"WEBP"
+
+
+def _safe_image_path(image_path: str) -> Optional[Path]:
+    """Resolve an image only when it lives inside the configured cache directory."""
+    raw = (image_path or "").strip()
+    if not raw or "\x00" in raw:
+        return None
+    cache_root = IMAGE_CACHE_DIR.resolve()
+    candidate = Path(raw)
+    options = [candidate] if candidate.is_absolute() else [cache_root / candidate, PROJECT_ROOT / candidate]
+    for option in options:
+        try:
+            resolved = option.resolve(strict=False)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if resolved == cache_root or not resolved.is_relative_to(cache_root):
+            continue
+        if resolved.suffix.lower() not in ALLOWED_IMAGE_EXTENSIONS:
+            continue
+        if not resolved.is_file() or not _has_image_magic(resolved):
+            continue
+        return resolved
+    return None
 
 
 def _required_output_columns() -> list[str]:
@@ -83,12 +146,9 @@ def image_proxy():
         abort(404)
 
     image_path = str(df.iloc[idx].get("vision_image_path", "") or "").strip()
-    if image_path:
-        p = Path(image_path)
-        if not p.is_absolute():
-            p = (PROJECT_ROOT / image_path).resolve()
-        if p.exists() and p.is_file():
-            return send_file(p)
+    resolved = _safe_image_path(image_path)
+    if resolved is not None:
+        return Response(resolved.read_bytes(), mimetype=IMAGE_MIME_TYPES[resolved.suffix.lower()])
     abort(404)
 
 
@@ -172,12 +232,7 @@ def index():
     row = df.iloc[idx]
     token = request.args.get("token", "")
     image_path = str(row.get("vision_image_path", "") or "").strip()
-    image_ok = False
-    if image_path:
-        p = Path(image_path)
-        if not p.is_absolute():
-            p = (PROJECT_ROOT / image_path).resolve()
-        image_ok = p.exists() and p.is_file()
+    image_ok = _safe_image_path(image_path) is not None
 
     image_src = url_for("image_proxy", idx=idx, token=token) if image_ok else ""
     meta = [(label, row.get(col, "")) for label, col in META_FIELDS if col in df.columns]

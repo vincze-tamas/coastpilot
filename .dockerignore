@@ -1,0 +1,19 @@
+.git
+.github
+.venv
+**/__pycache__
+*.pyc
+*.pyo
+cache
+logs
+public
+tests
+docs
+*.md
+*.log
+.env
+.DS_Store
+
+# Generated pipeline and demo trees, including nested backups.
+data/
+demo/

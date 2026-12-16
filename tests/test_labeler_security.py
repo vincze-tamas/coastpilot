@@ -84,5 +84,64 @@ class TestLabelerTokenSecurity(unittest.TestCase):
         self.assertEqual(pd.read_csv(self.output).loc[0, "gold_label"], "pebble")
 
 
+class TestLabelerImagePathRestriction(unittest.TestCase):
+    JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 16 + b"\xff\xd9"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        cache = root / "cache"
+        cache.mkdir()
+        self.good = cache / "segment.jpg"
+        self.good.write_bytes(self.JPEG)
+        self.secret = root / "secret.jpg"
+        self.secret.write_bytes(self.JPEG + b"TOPSECRET-MARKER")
+        self.notes = cache / "notes.txt"
+        self.notes.write_text("not-an-image", encoding="utf-8")
+        self.html = cache / "error.jpg"
+        self.html.write_bytes(b"<html>not-an-image</html>")
+        self.input = root / "input.csv"
+        self.output = root / "output.csv"
+        pd.DataFrame({
+            "segment_id": ["ok", "absolute", "relative", "extension", "html"],
+            "vision_image_path": [
+                str(self.good),
+                str(self.secret),
+                "../secret.jpg",
+                str(self.notes),
+                str(self.html),
+            ],
+        }).to_csv(self.input, index=False)
+        with patch.dict(os.environ, {
+            "COASTPILOT_LABEL_INPUT": str(self.input),
+            "COASTPILOT_LABEL_OUTPUT": str(self.output),
+            "COASTPILOT_LABEL_TOKEN": "unit-test-token",
+            "COASTPILOT_IMAGE_CACHE": str(cache),
+        }, clear=True):
+            module = runpy.run_path(str(LABELER_PATH), run_name="labeler_paths")
+        self.client = module["app"].test_client()
+
+    def test_cache_image_is_served_for_query_header_or_cookie(self):
+        query = self.client.get("/image?idx=0&token=unit-test-token")
+        header = self.client.get("/image?idx=0", headers={"X-Label-Token": "unit-test-token"})
+        self.client.set_cookie("label_token", "unit-test-token")
+        cookie = self.client.get("/image?idx=0")
+        for response in (query, header, cookie):
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertTrue(response.content_type.startswith("image/jpeg"))
+            self.assertTrue(response.data.startswith(b"\xff\xd8\xff"))
+
+    def test_paths_outside_cache_or_non_images_are_not_served(self):
+        for idx in (1, 2, 3, 4):
+            response = self.client.get(f"/image?idx={idx}&token=unit-test-token")
+            self.assertEqual(response.status_code, 404, idx)
+            self.assertNotIn(b"TOPSECRET-MARKER", response.data)
+
+    def test_mismatched_token_length_is_rejected(self):
+        response = self.client.get("/image?idx=0&token=x")
+        self.assertEqual(response.status_code, 403)
+
+
 if __name__ == "__main__":
     unittest.main()

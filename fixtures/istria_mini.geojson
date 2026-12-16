@@ -1,0 +1,69 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "osm_type": "way",
+        "osm_id": 1001,
+        "natural": "coastline",
+        "surface": null,
+        "source": "demo"
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [13.9, 44.77],
+          [13.9015, 44.7712],
+          [13.903, 44.7704],
+          [13.9045, 44.771],
+          [13.906, 44.7702]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "osm_type": "way",
+        "osm_id": 1002,
+        "natural": "beach",
+        "surface": "rock",
+        "source": "demo"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [13.901, 44.7698],
+            [13.904, 44.7698],
+            [13.904, 44.7716],
+            [13.901, 44.7716],
+            [13.901, 44.7698]
+          ]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "osm_type": "way",
+        "osm_id": 1003,
+        "natural": "beach",
+        "surface": "sand",
+        "source": "demo"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [13.9056, 44.77],
+            [13.9066, 44.77],
+            [13.9066, 44.7706],
+            [13.9056, 44.7706],
+            [13.9056, 44.77]
+          ]
+        ]
+      }
+    }
+  ]
+}
