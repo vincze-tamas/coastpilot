@@ -193,8 +193,11 @@ python -m compileall -q run_pipeline.py pipeline tests scripts tools
 python -m unittest discover -s tests -v
 ```
 
-CI does not require production secrets or start a server, the full pipeline,
-live data collection, vision API calls, or deployment.
+The same workflow also runs a `Docker offline demo` job. It builds the image
+from the checkout, runs `python scripts/run_demo.py` with `--network none`, and
+checks that `demo/public/coastpilot_map.html` is nonempty. That job uses the
+bundled fixture only. CI does not require production secrets, publish an image,
+start a live data collection, call a paid vision API, or deploy.
 
 ## Current limitations
 

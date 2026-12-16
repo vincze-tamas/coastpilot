@@ -31,3 +31,28 @@ jobs:
         run: python -m compileall -q run_pipeline.py pipeline tests scripts tools
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
+
+  docker-offline-demo:
+    name: Docker offline demo
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build image from the checkout
+        run: docker build --tag coastpilot:smoke .
+      - name: Run the bundled demo without network
+        run: |
+          mkdir -p "$RUNNER_TEMP/demo"
+          docker run --rm --network none \
+            --mount "type=bind,source=$RUNNER_TEMP/demo,target=/app/demo" \
+            coastpilot:smoke | tee "$RUNNER_TEMP/demo.log"
+          map="$RUNNER_TEMP/demo/public/coastpilot_map.html"
+          test -s "$map"
+          grep -q "Map written" "$RUNNER_TEMP/demo.log"
+          if grep -q "Fetching Overpass" "$RUNNER_TEMP/demo.log"; then
+            echo "offline demo attempted an Overpass request" >&2
+            exit 1
+          fi

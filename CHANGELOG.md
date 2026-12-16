@@ -18,6 +18,7 @@
 - Send JSON-safe segment geometry to the `http`, `openai_compatible`, and `local_command` providers, and leave the logger out of those payloads.
 - Turn missing and non-finite numbers into JSON null, and send those providers only an allowlisted segment payload so legacy imagery URLs stay local.
 - Build the Docker image from the tracked runtime sources only, and keep generated `data/` and `demo/` trees out of the build context.
+- Add a GitHub Actions smoke job that builds the image and runs the offline demo with no network.
 - Honor `--ai-provider`, and do not mark failed AI rows done, so the next run retries them.
 - Write a failure manifest and exit non-zero when a pipeline run raises. Report the real `newly_labeled_this_run` count.
 - Retry satellite downloads and refuse to cache non-image responses. Share `cache/vision` and the configured image size between the vision step and the provider.
