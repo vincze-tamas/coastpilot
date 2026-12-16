@@ -16,6 +16,7 @@
 - Count OpenAI chat and responses usage before the token budget, keep the offline demo on the local heuristic, rebuild demo artifacts when the mode changes, and escape model text in the map.
 - Write the demo under `demo/` so it does not replace pipeline files in `data/`, and keep `--force` offline on the bundled fixture instead of calling Overpass.
 - Send JSON-safe segment geometry to the `http`, `openai_compatible`, and `local_command` providers, and leave the logger out of those payloads.
+- Turn missing and non-finite numbers into JSON null, and send those providers only an allowlisted segment payload so legacy imagery URLs stay local.
 - Honor `--ai-provider`, and do not mark failed AI rows done, so the next run retries them.
 - Write a failure manifest and exit non-zero when a pipeline run raises. Report the real `newly_labeled_this_run` count.
 - Retry satellite downloads and refuse to cache non-image responses. Share `cache/vision` and the configured image size between the vision step and the provider.

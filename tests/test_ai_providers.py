@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import sys
 import tempfile
 import textwrap
@@ -7,10 +8,20 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import numpy as np
 from shapely.geometry import LineString
 
 from pipeline.ai.factory import build_ai_analyzer
-from pipeline.ai.providers import HttpAIAnalyzer, LocalCommandAIAnalyzer, OpenAICompatibleAnalyzer, PokeVisionProvider, _validate_structured_output
+from pipeline.ai.providers import (
+    OUTBOUND_SEGMENT_FIELDS,
+    HttpAIAnalyzer,
+    LocalCommandAIAnalyzer,
+    OpenAICompatibleAnalyzer,
+    PokeVisionProvider,
+    _jsonable,
+    _outbound_segment,
+    _validate_structured_output,
+)
 from pipeline.config import PipelineConfig
 
 
@@ -150,6 +161,85 @@ class TestNonVisionProviderPayloads(unittest.TestCase):
                 self.assertEqual(http.classify_segment(self.segment, self.context).label, "sand")
                 self.assertEqual(openai.classify_segment(self.segment, self.context).label, "sand")
             self.assertEqual(command.classify_segment(self.segment, self.context).label, "pebble")
+
+    def test_missing_numbers_become_json_null_and_geometry_stays(self):
+        line = LineString([(13.9, 44.77), (13.91, 44.78)])
+        matched = {
+            "segment_id": "matched",
+            "matched_beach_osm_id": np.int64(3),
+            "segment_length_m": np.float64(50.0),
+            "geometry": line,
+        }
+        unmatched = {
+            "segment_id": "unmatched",
+            "matched_beach_osm_id": np.float64("nan"),
+            "segment_length_m": float("nan"),
+            "source_osm_id": float("inf"),
+            "geometry": line,
+        }
+        self.assertIsNone(_jsonable(float("nan")))
+        self.assertIsNone(_jsonable(float("-inf")))
+        self.assertIsNone(_jsonable(np.float64("nan")))
+        self.assertEqual(_jsonable(np.float64(1.5)), 1.5)
+        encoded = json.dumps([_outbound_segment(matched), _outbound_segment(unmatched)], allow_nan=False)
+        parsed = json.loads(encoded)
+        self.assertEqual(parsed[0]["matched_beach_osm_id"], 3)
+        self.assertEqual(parsed[0]["segment_length_m"], 50.0)
+        self.assertIsNone(parsed[1]["matched_beach_osm_id"])
+        self.assertIsNone(parsed[1]["segment_length_m"])
+        self.assertIsNone(parsed[1]["source_osm_id"])
+        self.assertEqual(parsed[0]["geometry"]["type"], "LineString")
+        self.assertEqual(parsed[0]["geometry"]["coordinates"], [[13.9, 44.77], [13.91, 44.78]])
+        self.assertEqual(parsed[1]["geometry"]["coordinates"], [[13.9, 44.77], [13.91, 44.78]])
+        self.assertFalse(math.isnan(parsed[0]["segment_length_m"]))
+
+    def test_outbound_segment_allowlist_omits_legacy_urls_and_logger(self):
+        placeholder_url = "https://example.invalid/imagery?key=placeholder-basemap"
+        placeholder_token = "placeholder-access-token"
+        placeholder_note = "placeholder-legacy-rationale"
+        segment = {
+            "segment_id": "seg_allow",
+            "surface_class": "rock",
+            "matched_beach_osm_id": 3,
+            "geometry": LineString([(13.9, 44.77), (13.901, 44.771)]),
+            "vision_image_url": placeholder_url,
+            "vision_image_path": "/tmp/cache/segment.jpg",
+            "ai_rationale": placeholder_note,
+            "access_token": placeholder_token,
+        }
+        context = {
+            "version": "1.0.0",
+            "batch_limit": 1,
+            "logger": logging.getLogger("coastpilot-allowlist-test"),
+            "api_key": "placeholder-context-key",
+        }
+        captured = {}
+
+        def fake_post(url, json=None, headers=None, timeout=None):
+            captured["json"] = json
+            response = Mock()
+            response.raise_for_status.return_value = None
+            response.json.return_value = {"label": "rock", "confidence": 0.5, "rationale": "allowlist"}
+            return response
+
+        analyzer = HttpAIAnalyzer(endpoint="http://127.0.0.1:9/classify", model="fixture")
+        with patch("pipeline.ai.providers.requests.post", fake_post):
+            result = analyzer.classify_segment(segment, context)
+        self.assertEqual(result.label, "rock")
+        encoded = json.dumps(captured["json"], allow_nan=False)
+        self.assertNotIn(placeholder_url, encoded)
+        self.assertNotIn(placeholder_token, encoded)
+        self.assertNotIn(placeholder_note, encoded)
+        self.assertNotIn("placeholder-context-key", encoded)
+        self.assertNotIn("logger", encoded)
+        sent = captured["json"]["segment"]
+        self.assertTrue(set(sent).issubset(OUTBOUND_SEGMENT_FIELDS))
+        self.assertNotIn("vision_image_url", sent)
+        self.assertNotIn("access_token", sent)
+        self.assertEqual(sent["segment_id"], "seg_allow")
+        self.assertEqual(sent["geometry"]["type"], "LineString")
+        self.assertEqual(sent["matched_beach_osm_id"], 3)
+        self.assertEqual(set(captured["json"]["context"]), {"version", "batch_limit"})
 
 
 if __name__ == '__main__':

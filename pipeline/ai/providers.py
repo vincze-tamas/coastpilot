@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import math
 import os
 import subprocess
 import time
@@ -27,19 +28,42 @@ VISION_LABELS = ("rock", "pebble", "cobble", "sand", "built", "unknown")
 GEMINI_USAGE_LOG_FILENAME = "gemini_usage.log"
 
 
+# Fields a non-vision provider needs. Stored imagery URLs and credential metadata stay local.
+OUTBOUND_SEGMENT_FIELDS = (
+    "segment_id",
+    "surface_class",
+    "matched_beach_osm_id",
+    "source_osm_id",
+    "needs_ai",
+    "segment_length_m",
+    "pipeline_version",
+    "ai_vision_version",
+    "geometry",
+)
+OUTBOUND_CONTEXT_FIELDS = ("version", "batch_limit")
+
+
 def _jsonable(value):
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
     if isinstance(value, logging.Logger):
         return None
     geo = getattr(value, "__geo_interface__", None)
-    if isinstance(geo, dict) and "type" in geo:
+    if isinstance(geo, dict) and "type" in geo and not isinstance(value, (str, bytes, dict, list, tuple)):
         return _jsonable(dict(geo))
-    if hasattr(value, "item"):
+    if hasattr(value, "item") and not isinstance(value, (str, bytes, dict, list, tuple)):
         try:
-            return value.item()
+            unwrapped = value.item()
         except Exception:
             pass
+        else:
+            return _jsonable(unwrapped)
+    if value is None or isinstance(value, str) or isinstance(value, bool):
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return int(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return float(value)
     if isinstance(value, dict):
         return {str(key): _jsonable(item) for key, item in value.items()}
     if isinstance(value, (list, tuple, set)):
@@ -51,16 +75,13 @@ def _outbound_context(context: dict[str, Any] | None) -> dict[str, Any]:
     """JSON-ready context. The logger stays with the caller and is not sent."""
     if not context:
         return {}
-    visible = {
-        key: value
-        for key, value in context.items()
-        if key != "logger" and not isinstance(value, logging.Logger)
-    }
+    visible = {key: context[key] for key in OUTBOUND_CONTEXT_FIELDS if key in context}
     return _jsonable(visible)
 
 
 def _outbound_segment(segment: dict[str, Any]) -> dict[str, Any]:
-    return _jsonable(segment)
+    selected = {key: segment[key] for key in OUTBOUND_SEGMENT_FIELDS if key in segment}
+    return _jsonable(selected)
 
 
 def _gemini_usage_log_path() -> Path:
